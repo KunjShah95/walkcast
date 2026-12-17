@@ -1,6 +1,6 @@
 {
   "name": "walkcast",
-  "version": "0.11.1",
+  "version": "0.12.0",
   "private": true,
   "bin": {
     "walkcast": "bin/walkcast.mjs"
@@ -15,6 +15,7 @@
     "lab": "tsx apps/desktop/cli.ts",
     "app": "node --import tsx apps/desktop/cli.ts app",
     "test": "tsx --test --test-concurrency=2 test/*.test.ts",
+    "test:serial": "tsx --test --test-concurrency=1 test/*.test.ts",
     "typecheck": "tsc --noEmit && tsc -p apps/desktop/dashboard --noEmit && tsc -p apps/web --noEmit",
     "web:dev": "vite --config apps/web/vite.config.ts",
     "web:build": "node --import tsx apps/web/build.ts",

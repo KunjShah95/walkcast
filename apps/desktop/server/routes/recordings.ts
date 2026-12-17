@@ -6,7 +6,8 @@ import type { RecordingSummary } from "../../../../packages/core/src/data.ts";
 import type { TraceEvent } from "../../../../packages/core/src/capture/recorder.ts";
 import { log } from "../../../../packages/core/src/ops/log.ts";
 import { analyzeRecording } from "../../../../packages/core/src/record/insights.ts";
-import { buildSilentCopy, generateCaptionsFromAudio, isVoice, renarrate, voiceover } from "../../../../packages/core/src/record/media.ts";
+import { buildSilentCopy, generateCaptionsFromAudio, isVoice, renarrate, voiceover, applyFinish } from "../../../../packages/core/src/record/media.ts";
+import { FRAMES, type FinishFile, LOOKS, LOOK_LABEL, MUSIC_DEFAULT, clampMusicVolume, isFrame, isLook, musicExtension, musicFile, readFinish, removeMusic, storeMusic } from "../../../../packages/core/src/record/finish.ts";
 import { isCaptionStyle, isShape, socialExport } from "../../../../packages/core/src/record/social.ts";
 import { readSpan, trimRecording } from "../../../../packages/core/src/record/trim.ts";
 import { configuredSttProviders } from "../../../../packages/core/src/record/stt.ts";
@@ -76,6 +77,87 @@ export const recordingRoutes: Route[] = [
       writeFileSync(file, JSON.stringify(fresh, null, 2));
       await saveRecordingSummary(id, row.owner, fresh);
       return json(200, { recording: { ...fresh, id, dir: `recordings/${id}` } });
+    },
+  },
+  // The finishing look (colour grade and frame) and the music under the narration. Re-encoding
+  // the MP4 needs the raw browser video and the narration, which local recordings keep.
+  {
+    method: "GET",
+    path: /^\/api\/recordings\/([\w.-]+)\/finish$/,
+    auth: "owner-checked",
+    handler: async ({ json, params, canSee, deps: { root, media, findRecording } }) => {
+      const id = params[1]!;
+      const row = await findRecording(id);
+      if (!row || !canSee(row.owner)) return json(404, { error: "Recording not found." });
+      if (media.kind !== "local") return json(501, { error: "The look needs recordings kept on this server's disk." });
+      const dir = join(root, "recordings", id);
+      if (!existsSync(join(dir, "recording.json"))) return json(404, { error: "Recording not found." });
+      return json(200, { finish: readFinish(dir), music: musicFile(dir) !== null, looks: LOOKS, frames: FRAMES, labels: LOOK_LABEL });
+    },
+  },
+  {
+    method: "POST",
+    path: /^\/api\/recordings\/([\w.-]+)\/finish$/,
+    auth: "owner-checked",
+    handler: async ({ req, json, params, canSee, deps: { root, media, findRecording, saveRecordingSummary } }) => {
+      const id = params[1]!;
+      const row = await findRecording(id);
+      if (!row || !canSee(row.owner)) return json(404, { error: "Recording not found." });
+      if (media.kind !== "local") return json(501, { error: "Changing the look needs recordings kept on this server's disk." });
+      const dir = join(root, "recordings", id);
+      if (!existsSync(join(dir, "recording.json"))) return json(404, { error: "Recording not found." });
+      const b = await readJson(req, 10_000);
+      const current = readFinish(dir);
+      // Volume and ducking change the music settings; `music: null` turns the track off.
+      const music =
+        b.musicVolume !== undefined || typeof b.duck === "boolean"
+          ? { ...(current.music ?? MUSIC_DEFAULT), ...(b.musicVolume !== undefined ? { volume: clampMusicVolume(b.musicVolume) } : {}), ...(typeof b.duck === "boolean" ? { duck: b.duck } : {}) }
+          : b.music === null
+            ? null
+            : undefined;
+      const { finish, media: made } = await applyFinish(dir, {
+        ...(isLook(b.look) ? { look: b.look } : {}),
+        ...(isFrame(b.frame) ? { frame: b.frame } : {}),
+        ...(music !== undefined ? { music } : {}),
+      });
+      return json(200, { recording: await saveFinished(dir, id, row.owner, made, finish, saveRecordingSummary), finish });
+    },
+  },
+  {
+    method: "POST",
+    path: /^\/api\/recordings\/([\w.-]+)\/music$/,
+    auth: "owner-checked",
+    handler: async ({ req, json, params, canSee, deps: { root, media, findRecording, saveRecordingSummary } }) => {
+      const id = params[1]!;
+      const row = await findRecording(id);
+      if (!row || !canSee(row.owner)) return json(404, { error: "Recording not found." });
+      if (media.kind !== "local") return json(501, { error: "Music needs recordings kept on this server's disk." });
+      const dir = join(root, "recordings", id);
+      if (!existsSync(join(dir, "recording.json"))) return json(404, { error: "Recording not found." });
+      const temp = await readBodyToTemp(req, 20_000_000, "music");
+      try {
+        storeMusic(dir, readFileSync(temp), musicExtension(undefined, req.headers["content-type"]));
+      } finally {
+        rmSync(temp, { force: true });
+      }
+      const { finish, media: made } = await applyFinish(dir, { music: readFinish(dir).music ?? MUSIC_DEFAULT });
+      return json(200, { recording: await saveFinished(dir, id, row.owner, made, finish, saveRecordingSummary), finish });
+    },
+  },
+  {
+    method: "DELETE",
+    path: /^\/api\/recordings\/([\w.-]+)\/music$/,
+    auth: "owner-checked",
+    handler: async ({ json, params, canSee, deps: { root, media, findRecording, saveRecordingSummary } }) => {
+      const id = params[1]!;
+      const row = await findRecording(id);
+      if (!row || !canSee(row.owner)) return json(404, { error: "Recording not found." });
+      if (media.kind !== "local") return json(501, { error: "Music needs recordings kept on this server's disk." });
+      const dir = join(root, "recordings", id);
+      if (!existsSync(join(dir, "recording.json"))) return json(404, { error: "Recording not found." });
+      removeMusic(dir);
+      const { finish, media: made } = await applyFinish(dir, { music: null });
+      return json(200, { recording: await saveFinished(dir, id, row.owner, made, finish, saveRecordingSummary), finish });
     },
   },
   // The walkthrough re-framed for a feed: 9:16 or 1:1, captions burned in. Made on request,
@@ -485,3 +567,29 @@ export const documentRoutes: Route[] = [
     },
   },
 ];
+
+/**
+ * Re-read a recording's summary after a re-encode, record what changed (media files and the
+ * finish settings) and persist it. Returns the row the API answers with. Re-reading first keeps a
+ * share link or note created while ffmpeg ran from being written over.
+ */
+async function saveFinished(
+  dir: string,
+  id: string,
+  owner: string | null,
+  made: Partial<RecordingSummary["media"]>,
+  finish: FinishFile,
+  save: (id: string, owner: string | null, summary: RecordingSummary) => Promise<void>,
+): Promise<RecordingSummary & { id: string; dir: string }> {
+  const file = join(dir, "recording.json");
+  const summary = JSON.parse(readFileSync(file, "utf8")) as RecordingSummary;
+  const fresh = rereadSummary(file, summary);
+  // Only what the re-encode actually produced: a failed WebM step returns null and must not
+  // erase the narrated.webm the summary already lists.
+  const changed = Object.fromEntries(Object.entries(made).filter(([, v]) => v !== null && v !== undefined));
+  fresh.media = { ...fresh.media, ...changed, video: fresh.media.video };
+  (fresh as RecordingSummary & { finish?: FinishFile }).finish = finish;
+  writeFileSync(file, JSON.stringify(fresh, null, 2));
+  await save(id, owner, fresh);
+  return { ...fresh, id, dir: `recordings/${id}` };
+}

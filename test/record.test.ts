@@ -19,7 +19,9 @@ before(async () => {
 });
 after(async () => {
   await app.close();
-  rmSync(out, { recursive: true, force: true });
+  // A browser or ffmpeg process can still hold a file for a moment after it exits (EBUSY on
+  // Windows); the retries keep a cleanup hiccup from failing the whole file.
+  rmSync(out, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
 function filesContain(dir: string, needle: string): string[] {

@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useReducedMotion } from "motion/react";
-import { type Annotation, type Capabilities, type Voice, createAnnotation, deleteAnnotation, guideUrl, loadAnnotations, mediaUrl, renarrate, sttCaptions, uploadVoiceover, voicePreviewUrl } from "../lib/api.ts";
+import { type Annotation, type Capabilities, type FinishState, type Voice, createAnnotation, deleteAnnotation, guideUrl, loadAnnotations, loadFinish, mediaUrl, removeMusic, renarrate, setFinish, sttCaptions, uploadMusic, uploadVoiceover, voicePreviewUrl } from "../lib/api.ts";
 import { guideSteps } from "../../../../../packages/core/src/record/guide.ts";
 import { cn, ms } from "../lib/format.ts";
 import { VOICE_LABEL, usePrefs } from "../lib/prefs.ts";
@@ -387,8 +387,152 @@ export function Studio({
             }}
           />
         )}
+        {tab === "look" && (
+          <LookPanel
+            recording={r}
+            onSaved={(next) => {
+              setVersion((v) => v + 1);
+              onChange?.(next);
+            }}
+          />
+        )}
         </div>
       </Panel>
+    </div>
+  );
+}
+
+/**
+ * The finishing look of a recording: a colour grade ("famous filters"), the frame it is composed
+ * into (a reel-shaped frame pads a wide page over a blurred copy instead of cropping it) and the
+ * music under the narration. Every change re-encodes the MP4 on the server, so the button says so.
+ */
+function LookPanel({ recording: r, onSaved }: { recording: RecordingSummary; onSaved: (next: RecordingSummary) => void }) {
+  const [state, setState] = useState<FinishState | null>(null);
+  const [look, setLook] = useState("none");
+  const [frame, setFrame] = useState("wide");
+  const [volume, setVolume] = useState(22);
+  const [duck, setDuck] = useState(true);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+  const fileInput = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let live = true;
+    loadFinish(r.id)
+      .then((s) => {
+        if (!live) return;
+        setState(s);
+        setLook(s.finish.look);
+        setFrame(s.finish.frame);
+        setVolume(s.finish.music?.volume ?? 22);
+        setDuck(s.finish.music?.duck ?? true);
+      })
+      .catch((e) => live && setError(e instanceof Error ? e.message : String(e)));
+    return () => {
+      live = false;
+    };
+  }, [r.id, tick]);
+
+  const run = async (what: string, work: () => Promise<RecordingSummary>) => {
+    setBusy(what);
+    setError(null);
+    setNote(null);
+    try {
+      onSaved(await work());
+      setNote("Saved. The video was re-encoded with the new look.");
+      setTick((t) => t + 1);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const selectClass = "w-full rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[13px] text-ink outline-none focus:border-signal";
+  const labels = state?.labels ?? {};
+  const label = (v: string) => labels[v] ?? v[0]!.toUpperCase() + v.slice(1);
+
+  return (
+    <div className="grid min-h-0 flex-1 gap-5 overflow-y-auto p-4">
+      <p className="text-[13px] text-ink-2">
+        Finish the walkthrough without re-recording it: grade the colour, shape it for a feed, and lay music under the voice.
+      </p>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="grid gap-1 text-[12.5px] font-medium text-ink-2">
+          Filter
+          <select className={selectClass} value={look} onChange={(e) => setLook(e.target.value)} disabled={Boolean(busy)}>
+            {(state?.looks ?? ["none"]).map((v) => (
+              <option key={v} value={v}>
+                {label(v)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="grid gap-1 text-[12.5px] font-medium text-ink-2">
+          Frame
+          <select className={selectClass} value={frame} onChange={(e) => setFrame(e.target.value)} disabled={Boolean(busy)}>
+            {(state?.frames ?? ["wide"]).map((v) => (
+              <option key={v} value={v}>
+                {v === "wide" ? "Wide (16:9, as recorded)" : v === "vertical" ? "Reel (9:16)" : "Square (1:1)"}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      <div className="grid gap-3 rounded-xl border border-line bg-paper/60 p-3">
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-[12.5px] font-medium text-ink-2">Music</span>
+          <span className="text-[12px] text-ink-3">{state?.music ? "A track is set" : "No track yet"}</span>
+        </div>
+        <input
+          ref={fileInput}
+          type="file"
+          accept="audio/*"
+          disabled={Boolean(busy)}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (file) void run("music", () => uploadMusic(r.id, file));
+          }}
+          className="text-[13px]"
+        />
+        {state?.music && (
+          <>
+            <label className="grid gap-1 text-[12.5px] font-medium text-ink-2">
+              Music level: {volume}%
+              <input type="range" min={0} max={100} step={1} value={volume} onChange={(e) => setVolume(Number(e.target.value))} disabled={Boolean(busy)} />
+            </label>
+            <label className="flex items-center gap-2 text-[12.5px] text-ink-2">
+              <input type="checkbox" checked={duck} onChange={(e) => setDuck(e.target.checked)} disabled={Boolean(busy)} />
+              Lower the music while the narration speaks
+            </label>
+            <div>
+              <Button tone="ghost" disabled={Boolean(busy)} onClick={() => void run("remove", () => removeMusic(r.id))}>
+                Remove music
+              </Button>
+            </div>
+          </>
+        )}
+      </div>
+
+      <div className="flex items-center gap-2">
+        <Button
+          tone="primary"
+          disabled={Boolean(busy) || !state}
+          onClick={() => void run("apply", () => setFinish(r.id, { look, frame, musicVolume: volume, duck }))}
+        >
+          {busy === "apply" ? "Re-encoding…" : busy ? "Working…" : "Apply the look"}
+        </Button>
+        <span className="text-[12px] text-ink-3">Re-encodes the MP4; a reel frame takes a little longer.</span>
+      </div>
+
+      {error && <p className="text-[12.5px] text-fail">{error}</p>}
+      {note && <p className="text-[12.5px] text-pass">{note}</p>}
     </div>
   );
 }
@@ -399,6 +543,7 @@ const TABS = [
   ["notes", "Notes", undefined],
   ["script", "Script", "Edit the narration script"],
   ["voice", "Voice", "Record or upload your own voice"],
+  ["look", "Look", "Colour grade, reel frame and music"],
 ] as const;
 type Tab = (typeof TABS)[number][0];
 

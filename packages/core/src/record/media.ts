@@ -10,6 +10,7 @@ import { chooseVoiceEngine, type VoiceEngine, engineFor, fliteEngine, kokoroEngi
 import { cachedClip, clipKey, storeClip } from "./voice-cache.ts";
 import { transcribe } from "./stt.ts";
 import { readFocus, writeFocus, zoomFilterFor } from "./zoom.ts";
+import { type FinishFile, type Frame, type Look, type MusicSettings, MUSIC_DEFAULT, frameFilter, lookFilter, musicFile, musicMixFilter, readFinish, writeFinish } from "./finish.ts";
 import { DISK_FULL_MESSAGE, isDiskFull } from "../ops/disk.ts";
 import { forSpeech } from "./speech-text.ts";
 
@@ -102,8 +103,10 @@ async function buildMediaInner(dir: string, captions: Caption[], voice: Voice, e
     return silent(`Narration failed (${failureReason(e)}); the video has captions and a transcript.`);
   } finally {
     for (const [i] of captions.entries()) {
-      rmSync(join(dir, `.tts-${i}.wav`), { force: true });
-      rmSync(join(dir, `.tts-${i}.txt`), { force: true });
+      // maxRetries: on Windows an ffmpeg or voice process that just exited can still hold the
+      // file for a moment (EBUSY), and a cleanup failure must not fail a finished recording.
+      rmSync(join(dir, `.tts-${i}.wav`), { force: true, maxRetries: 5, retryDelay: 100 });
+      rmSync(join(dir, `.tts-${i}.txt`), { force: true, maxRetries: 5, retryDelay: 100 });
     }
   }
 }
@@ -212,27 +215,63 @@ function copyClip(from: string, to: string): boolean {
 }
 
 /** Video + narration track (+ captions) into the MP4 and the narrated WebM. */
-async function mux(dir: string, video: string, audio: string, audioSeconds: number, onProgress?: (p: string) => void): Promise<Pick<MediaResult, "mp4" | "webm" | "audio">> {
+async function mux(dir: string, video: string, audio: string, audioSeconds: number, onProgress?: (p: string) => void, finish: FinishFile = readFinish(dir)): Promise<Pick<MediaResult, "mp4" | "webm" | "audio">> {
   const videoSeconds = await probeSeconds(join(dir, video));
   const extra = Math.max(0, audioSeconds - videoSeconds + 0.5);
   const mp4 = join(dir, "recording.mp4");
+  const music = finish.music ? musicFile(dir) : null;
   // The zoom on each click and fill, when the recording has its moments and zoom is on. Only
   // the MP4 zooms: the WebM below is a stream copy of the browser's own video.
   onProgress?.("Encoding the MP4");
-  await withZoomFallback(zoomFilterFor(dir, videoSeconds), (zoom) =>
-    run([
-      "-i", join(dir, video),
-      "-i", audio,
-      "-i", join(dir, "captions.vtt"),
-      "-filter_complex", `[0:v]${zoom ? `${zoom},` : ""}tpad=stop_mode=clone:stop_duration=${extra.toFixed(2)},format=yuv420p[v]`,
-      "-map", "[v]", "-map", "1:a", "-map", "2:s",
+  const encode = (zoom: string | null, look: Look, frame: Frame, musicSettings: MusicSettings | null) => {
+    const args = ["-i", join(dir, video), "-i", audio];
+    const withMusic = musicSettings !== null && music !== null;
+    if (withMusic) args.push("-stream_loop", "-1", "-i", music!);
+    args.push("-i", join(dir, "captions.vtt"));
+    const captionInput = withMusic ? 3 : 2;
+    const before = [zoom, lookFilter(look)].filter(Boolean).join(",");
+    const framed = frameFilter(frame);
+    const tail = `tpad=stop_mode=clone:stop_duration=${extra.toFixed(2)},format=yuv420p[v]`;
+    const videoGraph = framed
+      ? `[0:v]${before ? `${before},` : ""}${framed};[out]${tail}`
+      : `[0:v]${before ? `${before},` : ""}${tail}`;
+    const audioGraph = withMusic ? musicMixFilter(musicSettings!, audioSeconds, 1, 2) : null;
+    args.push(
+      "-filter_complex", [videoGraph, ...(audioGraph ? [audioGraph] : [])].join(";"),
+      "-map", "[v]", "-map", audioGraph ? "[aout]" : "1:a", "-map", `${captionInput}:s`,
       "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-profile:v", "high", "-level", "4.2",
       "-c:a", "aac", "-b:a", "160k",
       "-c:s", "mov_text", "-metadata:s:s:0", "language=eng",
       "-movflags", "+faststart",
       mp4,
-    ]),
-  );
+    );
+    return run(args);
+  };
+  // Each finish is a garnish on an encode that must succeed anyway: a filter, frame or music file
+  // this ffmpeg rejects costs that garnish, never the MP4. Tried richest first, deduplicated.
+  const zoom = zoomFilterFor(dir, videoSeconds);
+  const attempts: { zoom: string | null; look: Look; frame: Frame; music: MusicSettings | null }[] = [
+    { zoom, look: finish.look, frame: finish.frame, music: music ? finish.music : null },
+    { zoom, look: "none", frame: "wide", music: music ? finish.music : null },
+    { zoom, look: "none", frame: "wide", music: null },
+    { zoom: null, look: "none", frame: "wide", music: null },
+  ];
+  const seen = new Set<string>();
+  let failure: unknown;
+  for (const a of attempts) {
+    const key = JSON.stringify(a);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      await encode(a.zoom, a.look, a.frame, a.music);
+      failure = undefined;
+      break;
+    } catch (e) {
+      failure ??= e;
+    }
+  }
+  if (failure) throw failure;
+
   const webm = join(dir, "narrated.webm");
   onProgress?.("Packaging the WebM");
   // The MP4 is the recording; the WebM is a second copy for browsers without H.264. A build of
@@ -253,22 +292,69 @@ async function mux(dir: string, video: string, audio: string, audioSeconds: numb
 }
 
 /** The visit with no narration: H.264 video plus the caption track, for when nothing speaks. */
-async function muxSilent(dir: string, video: string, onProgress?: (p: string) => void, outName = "recording.mp4"): Promise<Pick<MediaResult, "mp4">> {
+async function muxSilent(dir: string, video: string, onProgress?: (p: string) => void, outName = "recording.mp4", finish: Pick<FinishFile, "look" | "frame"> = readFinish(dir)): Promise<Pick<MediaResult, "mp4">> {
   const mp4 = join(dir, outName);
   onProgress?.("Encoding the MP4");
-  await withZoomFallback(zoomFilterFor(dir, await probeSeconds(join(dir, video))), (zoom) =>
-    run([
+  const encode = (zoom: string | null, look: Look, frame: Frame) => {
+    const before = [zoom, lookFilter(look)].filter(Boolean).join(",");
+    const framed = frameFilter(frame);
+    const graph = framed
+      ? `[0:v]${before ? `${before},` : ""}${framed};[out]format=yuv420p[v]`
+      : `[0:v]${before ? `${before},` : ""}format=yuv420p[v]`;
+    return run([
       "-i", join(dir, video),
       "-i", join(dir, "captions.vtt"),
-      "-map", "0:v", "-map", "1:s",
-      "-vf", `${zoom ? `${zoom},` : ""}format=yuv420p`,
+      "-filter_complex", graph,
+      "-map", "[v]", "-map", "1:s",
       "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-profile:v", "high", "-level", "4.2",
       "-c:s", "mov_text", "-metadata:s:s:0", "language=eng",
       "-movflags", "+faststart",
       mp4,
-    ]),
-  );
+    ]);
+  };
+  const zoom = zoomFilterFor(dir, await probeSeconds(join(dir, video)));
+  const attempts: [string | null, Look, Frame][] = [[zoom, finish.look, finish.frame], [zoom, "none", "wide"], [null, "none", "wide"]];
+  const seen = new Set<string>();
+  let failure: unknown;
+  for (const a of attempts) {
+    const key = JSON.stringify(a);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      await encode(...a);
+      failure = undefined;
+      break;
+    } catch (e) {
+      failure ??= e;
+    }
+  }
+  if (failure) throw failure;
   return { mp4: existsSync(mp4) && statSync(mp4).size > 0 ? outName : null };
+}
+
+/**
+ * Rebuild a recording's MP4 with a new look (colour grade), frame (reel shape) or music track.
+ * The raw browser video and the narration are kept beside it, so this is a re-encode, not a
+ * re-record; a recording whose raw video was cleaned away refuses with a clear message.
+ */
+export async function applyFinish(dir: string, changes: { look?: Look; frame?: Frame; music?: MusicSettings | null }, onProgress?: (p: string) => void): Promise<{ finish: FinishFile; media: Pick<MediaResult, "mp4" | "webm" | "audio"> }> {
+  const before = readFinish(dir);
+  const hasMusic = musicFile(dir) !== null;
+  const next: FinishFile = {
+    look: changes.look ?? before.look,
+    frame: changes.frame ?? before.frame,
+    music: changes.music === undefined ? (hasMusic ? (before.music ?? MUSIC_DEFAULT) : null) : changes.music && hasMusic ? changes.music : null,
+  };
+  writeFinish(dir, next);
+  const video = existsSync(join(dir, "video.webm")) ? "video.webm" : null;
+  if (!video) throw new Error("The original browser video isn't kept for this recording, so its look can't be changed.");
+  if (!canEncode()) throw new Error("ffmpeg (with libx264) is not installed.");
+  const audio = existsSync(join(dir, "narration.wav")) ? "narration.wav" : null;
+  if (!audio) {
+    const { mp4 } = await muxSilent(dir, video, onProgress, "recording.mp4", next);
+    return { finish: next, media: { mp4, webm: null, audio: null } };
+  }
+  return { finish: next, media: await mux(dir, video, join(dir, "narration.wav"), wavSeconds(join(dir, "narration.wav")), onProgress, next) };
 }
 
 /**
@@ -287,19 +373,6 @@ export async function buildSilentCopy(dir: string, onProgress?: (p: string) => v
   const { mp4 } = await muxSilent(dir, video, onProgress, outName);
   if (!mp4) throw new Error("Encoding the no-voice copy failed.");
   return mp4;
-}
-
-/**
- * Encode with the zoom, and once more without it when that fails. The zoom is a finish on the
- * MP4; a plan this ffmpeg rejects must cost the zoom, never the MP4 itself.
- */
-async function withZoomFallback(zoom: string | null, encode: (zoom: string | null) => Promise<unknown>): Promise<void> {
-  try {
-    await encode(zoom);
-  } catch (e) {
-    if (!zoom) throw e;
-    await encode(null);
-  }
 }
 
 /**
@@ -332,8 +405,10 @@ export async function renarrate(dir: string, captions: Caption[], voice: Voice, 
     return await narrate(dir, "video.webm", captions, fresh(), local!);
   } finally {
     for (const [i] of captions.entries()) {
-      rmSync(join(dir, `.tts-${i}.wav`), { force: true });
-      rmSync(join(dir, `.tts-${i}.txt`), { force: true });
+      // maxRetries: on Windows an ffmpeg or voice process that just exited can still hold the
+      // file for a moment (EBUSY), and a cleanup failure must not fail a finished recording.
+      rmSync(join(dir, `.tts-${i}.wav`), { force: true, maxRetries: 5, retryDelay: 100 });
+      rmSync(join(dir, `.tts-${i}.txt`), { force: true, maxRetries: 5, retryDelay: 100 });
     }
   }
 }

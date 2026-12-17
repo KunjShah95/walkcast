@@ -483,6 +483,68 @@ export function uploadVoiceover(id: string, audio: Blob): Promise<RecordingSumma
   return recordingCall(id, "voiceover", { headers: { "Content-Type": audio.type || "audio/webm" }, body: audio }, 120_000);
 }
 
+/** The finishing look and music of a recording, as the server has them. */
+export interface FinishState {
+  finish: { look: string; frame: string; music: { volume: number; fade: number; duck: boolean } | null };
+  /** Whether a music track is stored for this recording. */
+  music: boolean;
+  looks: string[];
+  frames: string[];
+  labels: Record<string, string>;
+}
+
+/** What changing the look may ask for: settings, or `music: null` to turn the track off. */
+export interface FinishChanges {
+  look?: string;
+  frame?: string;
+  musicVolume?: number;
+  duck?: boolean;
+  music?: null;
+}
+
+async function finishBody(res: Response): Promise<RecordingSummary> {
+  const body = (await res.json().catch(() => ({}))) as { recording?: RecordingSummary; error?: string };
+  if (res.status === 401) throw new SignInRequired(body.error ?? "Sign in first.");
+  if (!res.ok || !body.recording) throw new Error(body.error ?? `Request failed (${res.status}).`);
+  return body.recording;
+}
+
+export async function loadFinish(id: string): Promise<FinishState> {
+  const res = await fetch(`/api/recordings/${encodeURIComponent(id)}/finish`, { signal: AbortSignal.timeout(15_000) });
+  const body = (await res.json().catch(() => ({}))) as FinishState & { error?: string };
+  if (res.status === 401) throw new SignInRequired(body.error ?? "Sign in first.");
+  if (!res.ok || !body.finish) throw new Error(body.error ?? `Couldn't read the look (${res.status}).`);
+  return body;
+}
+
+/** Change the colour grade, the frame or the music level; the MP4 is re-encoded on the server. */
+export async function setFinish(id: string, changes: FinishChanges): Promise<RecordingSummary> {
+  const res = await fetch(`/api/recordings/${encodeURIComponent(id)}/finish`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(changes),
+    signal: AbortSignal.timeout(300_000),
+  });
+  return finishBody(res);
+}
+
+/** Add (or replace) the music under the narration, then re-encode. */
+export async function uploadMusic(id: string, audio: Blob): Promise<RecordingSummary> {
+  const res = await fetch(`/api/recordings/${encodeURIComponent(id)}/music`, {
+    method: "POST",
+    headers: { "Content-Type": audio.type || "audio/mpeg" },
+    body: audio,
+    signal: AbortSignal.timeout(300_000),
+  });
+  return finishBody(res);
+}
+
+/** Remove the music track and re-encode without it. */
+export async function removeMusic(id: string): Promise<RecordingSummary> {
+  const res = await fetch(`/api/recordings/${encodeURIComponent(id)}/music`, { method: "DELETE", signal: AbortSignal.timeout(300_000) });
+  return finishBody(res);
+}
+
 /** Re-frame the walkthrough for a feed: 9:16 or 1:1, with the captions burned in. */
 export async function exportShape(id: string, shape: "vertical" | "square"): Promise<RecordingSummary> {
   const res = await fetch(`/api/recordings/${encodeURIComponent(id)}/export?shape=${shape}`, { method: "POST", signal: AbortSignal.timeout(15_000) });

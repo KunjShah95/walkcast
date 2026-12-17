@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { DuplicateError, type Store, type User } from "../../../packages/core/src/store/index.ts";
+import { log } from "../../../packages/core/src/ops/log.ts";
 import { AuthError, Sessions, appendCookie, cookie, normalizeEmail, readCookie, safeNext } from "./auth.ts";
 
 /**
@@ -115,10 +116,10 @@ export class SupabaseAuth extends Sessions {
       return { confirmEmail: true };
     } catch (e) {
       if (e instanceof AuthError) throw e;
+      const mapped = this.mapError(e, "sign-up");
+      if (mapped) throw mapped;
       if (e instanceof SupabaseError) {
-        if (/rate limit/i.test(e.message) || e.status === 429) throw new AuthError(429, "Too many sign-up emails right now. Please wait a minute and try again.");
         if (e.status === 409 || /already|registered|exists/i.test(e.message)) throw new AuthError(409, "An account with this email already exists. Sign in instead.");
-        if (e.status >= 500) throw new AuthError(503, "Sign-in service is temporarily unavailable. Please try again.");
         if (e.status >= 400 && e.status < 500) throw new AuthError(400, e.message || "Sign-up failed. Please check your details and try again.");
       }
       throw e;
@@ -133,12 +134,10 @@ export class SupabaseAuth extends Sessions {
       return await this.adopt(session);
     } catch (e) {
       if (e instanceof AuthError) throw e;
-      if (e instanceof SupabaseError) {
-        if (/rate limit/i.test(e.message) || e.status === 429) throw new AuthError(429, "Too many sign-in attempts right now. Please wait a minute and try again.");
-        if (e.code === "email_not_confirmed") throw new AuthError(403, "Confirm your email address first: open the link we sent you, then sign in.");
-        if (e.status >= 500) throw new AuthError(503, "Sign-in service is temporarily unavailable. Please try again.");
-        if (e.status < 500) throw new AuthError(401, "Email or password is incorrect.");
-      }
+      const mapped = this.mapError(e, "sign-in");
+      if (mapped) throw mapped;
+      if (e instanceof SupabaseError && e.code === "email_not_confirmed") throw new AuthError(403, "Confirm your email address first: open the link we sent you, then sign in.");
+      if (e instanceof SupabaseError && e.status < 500) throw new AuthError(401, "Email or password is incorrect.");
       throw e;
     }
   }
@@ -169,6 +168,8 @@ export class SupabaseAuth extends Sessions {
       throw new AuthError(400, "Your email is confirmed. Sign in with your email and password to continue.");
     }
     const session = await this.call<SupabaseSession>("POST", "/token?grant_type=pkce", { auth_code: code, code_verifier: flow.verifier }).catch((e: unknown) => {
+      const mapped = this.mapError(e, "callback");
+      if (mapped) throw mapped;
       throw e instanceof SupabaseError && e.status < 500 ? new AuthError(400, "This sign-in link has expired or was already used. Please try again.") : e;
     });
     if (flow.purpose === "recovery") {
@@ -225,7 +226,8 @@ export class SupabaseAuth extends Sessions {
       });
       flow.user = await this.adopt(session);
     } catch (e) {
-      flow.error = e instanceof AuthError ? e.message : "Sign-in failed. Please try again.";
+      const mapped = this.mapError(e, "desktop-callback");
+      flow.error = mapped?.message ?? (e instanceof AuthError ? e.message : "Sign-in failed. Please try again.");
       throw e;
     }
   }
@@ -241,6 +243,8 @@ export class SupabaseAuth extends Sessions {
     if (flow.user || flow.error) throw new AuthError(400, "This sign-in has already finished.");
     try {
       const session = await this.call<SupabaseSession>("POST", "/token?grant_type=pkce", { auth_code: code, code_verifier: flow.verifier }).catch((e: unknown) => {
+        const mapped = this.mapError(e, "deep-link");
+        if (mapped) throw mapped;
         throw e instanceof SupabaseError && e.status < 500 ? new AuthError(400, "This sign-in link has expired or was already used. Please try again.") : e;
       });
       const user = await this.adopt(session);
@@ -282,11 +286,9 @@ export class SupabaseAuth extends Sessions {
     this.setFlow(res, { verifier, next: "/app#record", purpose: "recovery" });
     await this.call("POST", `/recover?redirect_to=${encodeURIComponent(this.callbackUrl)}`, { email, code_challenge: challenge, code_challenge_method: "s256" }).catch((e: unknown) => {
       if (e instanceof AuthError) throw e;
-      if (e instanceof SupabaseError) {
-        if (/rate limit/i.test(e.message) || e.status === 429) throw new AuthError(429, "Too many password-reset emails right now. Please wait a minute and try again.");
-        if (e.status >= 500) throw new AuthError(503, "Sign-in service is temporarily unavailable. Please try again.");
-        return;
-      }
+      const mapped = this.mapError(e, "password-reset");
+      if (mapped) throw mapped;
+      if (e instanceof SupabaseError) return;
       throw e;
     });
   }
@@ -298,11 +300,9 @@ export class SupabaseAuth extends Sessions {
     appendCookie(res, cookie(RECOVERY_COOKIE, "", 0, this.secure));
     const user = await this.call<SupabaseUser>("PUT", "/user", { password }, token).catch((e: unknown) => {
       if (e instanceof AuthError) throw e;
-      if (e instanceof SupabaseError) {
-        if (/rate limit/i.test(e.message) || e.status === 429) throw new AuthError(429, "Too many attempts right now. Please wait a minute and try again.");
-        if (e.status >= 500) throw new AuthError(503, "Sign-in service is temporarily unavailable. Please try again.");
-        if (e.status < 500) throw new AuthError(400, e.message);
-      }
+      const mapped = this.mapError(e, "set-password");
+      if (mapped) throw mapped;
+      if (e instanceof SupabaseError) throw new AuthError(400, e.message);
       throw e;
     });
     const linked = await this.link(user);
@@ -360,6 +360,29 @@ export class SupabaseAuth extends Sessions {
   }
 
   // ---------------------------------------------------------------- plumbing
+
+  /**
+   * Log what Supabase actually said, then answer with something the person can act on. Before
+   * this, an unreachable service or a bad shipped API key both surfaced as "Email or password is
+   * incorrect", and the real reason was thrown away - customers retyped their password forever.
+   * Returns null for a plain 4xx the caller already words itself (wrong password, taken email).
+   */
+  private mapError(e: unknown, action: string): AuthError | null {
+    if (e instanceof AuthError) return e;
+    if (e instanceof SupabaseError) {
+      const detail = { action, status: e.status, code: e.code, message: e.message };
+      if (e.status >= 500) log.error("auth.supabase_error", detail);
+      else log.warn("auth.supabase_error", detail);
+      if (e.status === 429 || /rate limit/i.test(e.message)) return new AuthError(429, "Too many attempts right now. Please wait a minute and try again.");
+      // A wrong or missing anon key is the app's fault, not the person's: say so. ("invalid JWT"
+      // is deliberately not here: an expired user token is a normal 4xx, not a config error.)
+      if (/api key|apikey|no authorization/i.test(e.message)) return new AuthError(503, "Sign-in is misconfigured in this copy of Walkcast. Install the latest version, or contact support.");
+      if (e.status >= 500) return new AuthError(503, "Sign-in service is temporarily unavailable. Please try again.");
+      return null;
+    }
+    log.error("auth.supabase_unreachable", { action, error: e instanceof Error ? e.message : String(e) });
+    return new AuthError(503, "Couldn't reach the sign-in service. Check your connection and try again.");
+  }
 
   private setFlow(res: ServerResponse, flow: Flow, maxAge = 900): void {
     // The verifier is useless without the code Supabase sends to this callback; HttpOnly.

@@ -5,6 +5,21 @@ All notable changes to Walkcast are documented here. The format follows
 [Semantic Versioning](https://semver.org/). The GitHub release body for each version lives in
 `.github/release-notes/v<version>.md`.
 
+## [0.12.0] - 2026-12-17
+
+### Added
+
+- Finishing looks for a recording, in the Studio's new **Look** tab: eight colour grades (Cinematic, Vivid, Warm, Cool, Vintage, Noir, Film grain, or the original), applied while the MP4 is encoded.
+- Reel framing: 16:9 as recorded, 9:16 for a reel or short, or 1:1 for a square post. The page is padded over a blurred copy of itself instead of being cropped, so nothing is cut off.
+- Music under the narration: upload a track, set its level, fade it in and out, and optionally duck it under the voice. The choice is kept beside the recording and survives re-narration.
+- Every look and music step is best-effort: a filter or track this ffmpeg rejects costs that extra, never the MP4.
+
+### Fixed
+
+- The browser-setup card no longer tells people to "check the connection" when the real problem was a missing browser file; it now points at the antivirus and the retry.
+- Sign-in failures say what really happened: an unreachable sign-in service or a misconfigured shipped Supabase key is reported as such instead of "Email or password is incorrect", and the real Supabase status, code and message are written to the log.
+- A temp-file cleanup that races a just-exited voice or ffmpeg process no longer fails a finished recording (Windows `EBUSY`).
+
 ## [0.11.0] - 2026-11-21
 
 ### Added

@@ -97,7 +97,8 @@ export function BrowserSetup() {
       {setup.state === "failed" && (
         <>
           <p className="text-[13.5px] font-medium text-fail">The recording browser didn't install</p>
-          <p className="mt-1 break-words text-[12.5px] text-ink-2">{setup.error ?? "The download stopped."} Check the connection and try again.</p>
+          <p className="mt-1 break-words text-[12.5px] text-ink-2">{setup.error ?? "The download stopped."}</p>
+          <p className="mt-1 text-[12.5px] text-ink-2">Try again. If it keeps failing, check your connection and allow Walkcast in your antivirus.</p>
           <button
             type="button"
             onClick={retry}
