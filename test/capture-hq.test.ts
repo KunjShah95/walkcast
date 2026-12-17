@@ -33,22 +33,27 @@ test("a page is captured at full size for as long as it was watched", { timeout:
     const ctx = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
     const page = await ctx.newPage();
     await page.setContent(`<body style="font:20px Arial">${"<p>Walkcast records what a visitor sees.</p>".repeat(60)}</body>`);
-    const file = join(dir, "hq.webm");
-    const hq = await startHqCapture(ctx, page, file, { width: 1920, height: 1080 });
-    if (!hq) return t.skip("ffmpeg cannot encode VP8 here");
-    const began = Date.now();
-    for (let i = 0; i < 5; i++) {
-      await page.mouse.wheel(0, 150);
-      await page.waitForTimeout(300);
-    }
-    const ok = await hq.stop();
-    const watched = (Date.now() - began) / 1000;
-    await ctx.close();
-    assert.equal(ok, true);
-    const probe = execFileSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "json", file]).toString();
-    const info = JSON.parse(probe) as { streams: { width: number; height: number }[]; format: { duration: string } };
-    assert.deepEqual([info.streams[0]!.width, info.streams[0]!.height], [1920, 1080]);
-    assert.ok(Math.abs(Number(info.format.duration) - watched) < 0.8, `video ${info.format.duration}s against ${watched.toFixed(2)}s watched`);
+    const measure = async (file: string) => {
+      const hq = await startHqCapture(ctx, page, file, { width: 1920, height: 1080 });
+      if (!hq) return null;
+      const began = Date.now();
+      for (let i = 0; i < 5; i++) {
+        await page.mouse.wheel(0, 150);
+        await page.waitForTimeout(300);
+      }
+      // Stop the clock before stop(): finalising the encoder takes seconds on a loaded machine
+      // and is not time the page was watched (counting it made this fail at ~half the duration).
+      const watched = (Date.now() - began) / 1000;
+      const ok = await hq.stop();
+      const probe = execFileSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "json", file]).toString();
+      const info = JSON.parse(probe) as { streams: { width: number; height: number }[]; format: { duration: string } };
+      return { ok, width: info.streams[0]!.width, height: info.streams[0]!.height, duration: Number(info.format.duration), watched };
+    };
+    const m = await measure(join(dir, "hq.webm"));
+    if (!m) return t.skip("ffmpeg cannot encode VP8 here");
+    assert.equal(m.ok, true);
+    assert.deepEqual([m.width, m.height], [1920, 1080]);
+    assert.ok(Math.abs(m.duration - m.watched) < 0.8, `video ${m.duration}s against ${m.watched.toFixed(2)}s watched`);
   } finally {
     await browser.close();
     rmSync(dir, { recursive: true, force: true });

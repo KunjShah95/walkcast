@@ -511,7 +511,17 @@ test("every route answers as it did before the route table", { timeout: 120_000 
   const srv = await serveDashboard(0, { root, unref: true, store, media: new LocalMedia(join(root, "recordings")), worker: false, requireAuth: true, reveal: (p) => revealed.push(p), onShutdown: () => undefined });
   // A second server behind TLS: the https redirect and HSTS.
   const tls = await serveDashboard(0, { root, unref: true, store, media: new LocalMedia(join(root, "recordings")), worker: false, requireAuth: true, siteUrl: "https://walkcast.example" });
+  const realFetch = globalThis.fetch;
   try {
+    // /api/update asks GitHub for the latest release. Stub only that URL, so this inventory
+    // tests the route's wiring rather than GitHub's rate limit (a 403 there turned main red).
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("https://api.github.com/repos/KunjShah95/walkcast/releases/latest")) {
+        return new Response(JSON.stringify({ tag_name: "v0.0.0", html_url: "https://github.com/KunjShah95/walkcast/releases", body: "", published_at: "2026-01-01T00:00:00Z" }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
     const signup = await fetch(`${srv.url}/auth/signup`, { method: "POST", body: JSON.stringify({ email: "inventory@example.com", password: "a-good-password" }) });
     assert.equal(signup.status, 201);
     const cookie = signup.headers.get("set-cookie")!.split(";")[0]!;
@@ -568,6 +578,7 @@ test("every route answers as it did before the route table", { timeout: 120_000 
     }
     assert.deepEqual(problems, []);
   } finally {
+    globalThis.fetch = realFetch;
     await srv.close(100);
     await tls.close(100);
   }
